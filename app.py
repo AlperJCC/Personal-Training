@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -55,6 +55,11 @@ CATEGORY_ID = os.environ["REDEEM_CATEGORY_ID"]  # e.g. "TAG8557"
 CACHE_REFRESH_INTERVAL_SECONDS = int(
     os.environ.get("CACHE_REFRESH_INTERVAL_SECONDS", 24 * 60 * 60)
 )
+
+# How far back the offering search's as_of window reaches, so offerings that
+# have closed to new registrations stay in the cache (see
+# refresh_offering_cache). Two years, matching the daxko-mcp connector.
+OFFERING_LOOKBACK_DAYS = 730
 
 # Local instructor mapping (Daxko's API has no clean instructor-list
 # endpoint outside the cart-registration flow, so this is maintained by
@@ -117,8 +122,45 @@ _offering_cache = {"offerings": [], "last_refreshed": None}
 _offering_cache_lock = threading.Lock()
 
 
+def _search_offerings(access_token, as_of=None):
+    """All package offerings in CATEGORY_ID at BRANCH_ID, following the
+    search's `after` cursor across pages."""
+    offerings, after = [], None
+    while True:
+        params = {
+            "category_ids": CATEGORY_ID,
+            "offering_types": "package",
+            "location_ids": BRANCH_ID,
+            "limit": 100,
+        }
+        if as_of:
+            params["as_of"] = as_of
+        if after:
+            params["after"] = after
+        resp = requests.get(
+            f"{DAXKO_BASE}/programs/offerings/search",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params=params,
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        batch = data.get("offerings") or []
+        offerings.extend(batch)
+        after = data.get("after")
+        if not after or not batch:
+            return offerings
+
+
 def refresh_offering_cache():
     """Pull all package-type offerings scoped to CATEGORY_ID.
+
+    Daxko's offering search only returns offerings that are open for
+    registration right now. A member's package stays redeemable after its
+    offering closes to new sign-ups, so a closed offering must still be in
+    this cache. A second search with an `as_of` window (registration window
+    touching the last two years) picks those up; the results are merged.
+    This is the same approach the daxko-mcp connector uses.
 
     NOTE: the search API nests program_id under offering["program"]["id"],
     NOT a flat "program_id" key — verified against the OpenAPI spec. We
@@ -126,21 +168,25 @@ def refresh_offering_cache():
     offering["program_id"] / offering["offering_id"] access.
     """
     access_token = get_access_token()
-    resp = requests.get(
-        f"{DAXKO_BASE}/programs/offerings/search",
-        headers={"Authorization": f"Bearer {access_token}"},
-        params={
-            "category_ids": CATEGORY_ID,
-            "offering_types": "package",
-            "location_ids": BRANCH_ID,
-        },
-        timeout=10,
-    )
-    resp.raise_for_status()
-    data = resp.json()
+
+    found = {}
+    for offering in _search_offerings(access_token):
+        if offering.get("id"):
+            found[offering["id"]] = offering
+    open_count = len(found)
+
+    lookback_start = datetime.now(BRANCH_TIMEZONE).date() - timedelta(days=OFFERING_LOOKBACK_DAYS)
+    as_of = f"{{start:{lookback_start.isoformat()}T00:00:00,end:2099-12-31T23:59:59}}"
+    try:
+        for offering in _search_offerings(access_token, as_of=as_of):
+            if offering.get("id"):
+                found.setdefault(offering["id"], offering)
+    except requests.RequestException:
+        # Keep the currently-open offerings rather than failing the refresh.
+        log.exception("Offering search with as_of window failed; caching open offerings only")
 
     flattened = []
-    for offering in data.get("offerings", []):
+    for offering in found.values():
         program = offering.get("program") or {}
         flattened.append({
             "offering_id": offering.get("id"),
@@ -152,9 +198,12 @@ def refresh_offering_cache():
         _offering_cache["offerings"] = flattened
         _offering_cache["last_refreshed"] = datetime.now(timezone.utc)
     log.info(
-        "Offering cache refreshed: %d offering(s) in category %s",
+        "Offering cache refreshed: %d offering(s) in category %s "
+        "(%d open for registration, %d closed)",
         len(flattened),
         CATEGORY_ID,
+        open_count,
+        len(flattened) - open_count,
     )
 
 

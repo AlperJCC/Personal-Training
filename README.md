@@ -18,6 +18,14 @@ this one.
 
 ## Flow
 
+On startup and every `CACHE_REFRESH_INTERVAL_SECONDS`, the app caches the
+package offerings in `REDEEM_CATEGORY_ID` via `GET /programs/offerings/search`.
+That search only returns offerings currently open for registration, but a
+member's package stays redeemable after its offering stops selling. So the
+search runs a second time with an `as_of` window reaching back two years
+(`{start:YYYY-MM-DDT00:00:00,end:2099-12-31T23:59:59}`, the same approach as
+the `daxko-mcp` connector), and the two results are merged.
+
 1. Barcode scanned → `GET /members/?barcode={barcode}&active_only=true`
    → member_id, name. The search response has no photos, so the photo
    comes from a separate, best-effort `GET /members/{member_id}`.
@@ -92,8 +100,8 @@ python app.py           # dev server on http://localhost:5000
   many offerings it holds. Point the Render health check at it. An
   `offering_count` of 0 means the category search matched nothing and every
   scan will fail with `no_active_package` — check `REDEEM_CATEGORY_ID`.
-  The startup log line `Offering cache refreshed: N offering(s) in
-  category ...` shows the same thing.
+  The log line `Offering cache refreshed: N offering(s) in category ...
+  (X open for registration, Y closed)` shows the same thing.
 - On Render's free plan the service sleeps after ~15 minutes idle, so the
   first scan after a quiet spell waits for a cold start and a fresh cache
   load. A paid instance avoids this for a kiosk that has to answer
