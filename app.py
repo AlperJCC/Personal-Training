@@ -185,6 +185,8 @@ def kiosk():
 
 @app.route("/healthz")
 def healthz():
+    # offering_count of 0 means the category search matched nothing, so
+    # every scan will fail with no_active_package — check REDEEM_CATEGORY_ID.
     return jsonify({
         "status": "ok",
         "offering_cache_last_refreshed": (
@@ -192,46 +194,7 @@ def healthz():
             if _offering_cache["last_refreshed"]
             else None
         ),
-    })
-
-
-@app.route("/api/debug/offerings")
-def debug_offerings():
-    """
-    TEMPORARY debug endpoint — remove before going live. Dumps the current
-    offering cache so we can confirm what CATEGORY_ID actually resolved to,
-    without digging through log history.
-    """
-    return jsonify({
-        "category_id": CATEGORY_ID,
-        "branch_id": BRANCH_ID,
         "offering_count": len(_offering_cache["offerings"]),
-        "offerings": _offering_cache["offerings"],
-        "last_refreshed": (
-            _offering_cache["last_refreshed"].isoformat()
-            if _offering_cache["last_refreshed"]
-            else None
-        ),
-    })
-
-
-@app.route("/api/debug/registrations/<member_id>")
-def debug_registrations(member_id):
-    """
-    TEMPORARY debug endpoint — remove before going live. Shows the raw
-    package registrations Daxko returns for a given member, so we can see
-    exactly what session_details looks like for real data.
-    """
-    access_token = get_access_token()
-    resp = requests.get(
-        f"{DAXKO_BASE}/members/{member_id}/registrations",
-        headers={"Authorization": f"Bearer {access_token}"},
-        params={"program_type": "package"},
-        timeout=10,
-    )
-    return jsonify({
-        "status_code": resp.status_code,
-        "body": resp.json() if resp.headers.get("content-type", "").startswith("application/json") else resp.text,
     })
 
 
@@ -415,8 +378,14 @@ def fetch_member_photo(member_id, access_token):
 
 
 def already_redeemed_today(package):
-    """Check redeemed_sessions for any redemption dated today (local date)."""
-    today = datetime.now().strftime("%m/%d/%Y")
+    """Check redeemed_sessions for any redemption dated today.
+
+    "Today" is the branch's local date, not the server's: Render's clock is
+    UTC, which is already tomorrow from ~7-8pm Eastern onward. Using the
+    server date there would miss that evening's earlier redemption and let
+    a second one through.
+    """
+    today = datetime.now(BRANCH_TIMEZONE).strftime("%m/%d/%Y")
     for session in package.get("redeemed_sessions", []):
         if session["redeemed_date"] == today:
             return True
