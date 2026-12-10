@@ -65,6 +65,19 @@ alert, so it doesn't interrupt staff at every future check-in but leaves a
 reviewable trail. Note-writing is best-effort and never blocks or crashes
 the scan response.
 
+Every scan also writes one `Scan result:` line to the app log (INFO for
+`redeemed`/`declined`, WARNING for `error`), for example:
+
+```
+Scan result: status=redeemed member=M123 offering="8 Session Package" remaining=5/8
+Scan result: status=declined reason=daily_cap member=M123 offering="8 Session Package"
+Scan result: status=error reason=member_not_found barcode=...4821 (10 chars) message="Member not found"
+```
+
+It carries the Daxko `member_id`, never the member's name. When no member
+matched, it logs only the barcode's last four characters and length.
+Search Render's logs for `Scan result` to see what each scan did.
+
 ## Setup
 
 ```bash

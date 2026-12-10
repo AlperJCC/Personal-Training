@@ -252,14 +252,50 @@ def scan_member():
     """
     Fully automatic: scan -> lookup -> redeem, no staff/member interaction.
     Returns a result the kiosk UI displays for ~3 seconds then resets.
+    Every outcome is also written to the app log as one "Scan result:" line.
     """
     barcode = (request.json or {}).get("barcode", "").strip()
+    result = process_scan(barcode)
+    log_scan_result(result, barcode)
+    return jsonify(result), 200
+
+
+def log_scan_result(result, barcode):
+    """One log line per scan, so each outcome is visible in Render's logs.
+
+    Logs the Daxko member_id, never the member's name. When no member
+    matched there is no member_id, so it logs only the barcode's last four
+    characters and its length, which is enough to spot a mis-read.
+    """
+    parts = [f"status={result['status']}"]
+    if result.get("reason"):
+        parts.append(f"reason={result['reason']}")
+    member_id = (result.get("member") or {}).get("member_id")
+    if member_id:
+        parts.append(f"member={member_id}")
+    elif barcode:
+        parts.append(f"barcode=...{barcode[-4:]} ({len(barcode)} chars)")
+    else:
+        parts.append("barcode=(empty)")
+    if result.get("offering_name"):
+        parts.append(f'offering="{result["offering_name"]}"')
+    if result["status"] == "redeemed":
+        parts.append(f"remaining={result['remaining_instances']}/{result['total_instances']}")
+    if result["status"] == "error":
+        parts.append(f'message="{result["message"]}"')
+    level = logging.WARNING if result["status"] == "error" else logging.INFO
+    log.log(level, "Scan result: %s", " ".join(parts))
+
+
+def process_scan(barcode):
+    """Look up the member, find their package and redeem one session.
+    Returns the response dict for /api/scan."""
     if not barcode:
-        return jsonify({
+        return {
             "status": "error",
             "reason": "member_not_found",
             "message": "No barcode received",
-        }), 200
+        }
 
     try:
         access_token = get_access_token()
@@ -275,18 +311,18 @@ def scan_member():
         members = resp.json().get("members", [])
     except requests.RequestException:
         log.exception("Daxko API error during member lookup")
-        return jsonify({
+        return {
             "status": "error",
             "reason": "api_error",
             "message": "Unable to process — see front desk",
-        }), 200
+        }
 
     if not members:
-        return jsonify({
+        return {
             "status": "error",
             "reason": "member_not_found",
             "message": "Member not found",
-        }), 200
+        }
 
     member = members[0]
     member_id = member["member_id"]
@@ -310,12 +346,12 @@ def scan_member():
             member_id, access_token,
             "Auto-redeem failed: offering cache not yet loaded"
         )
-        return jsonify({
+        return {
             "status": "error",
             "reason": "api_error",
             "message": "System not ready — see front desk",
             "member": member_summary,
-        }), 200
+        }
 
     try:
         matches = find_active_packages_for_member(member_id, access_token)
@@ -325,24 +361,24 @@ def scan_member():
             member_id, access_token,
             f"Auto-redeem API error while checking packages: {e}"
         )
-        return jsonify({
+        return {
             "status": "error",
             "reason": "api_error",
             "message": "Unable to process — see front desk",
             "member": member_summary,
-        }), 200
+        }
 
     if not matches:
         log_failure_note(
             member_id, access_token,
             "Auto-redeem failed: no active package found in this category"
         )
-        return jsonify({
+        return {
             "status": "error",
             "reason": "no_active_package",
             "message": "No active sessions found — see front desk",
             "member": member_summary,
-        }), 200
+        }
 
     if len(matches) > 1:
         matches.sort(key=lambda m: m["expiration_date"])
@@ -350,13 +386,13 @@ def scan_member():
     chosen = matches[0]
 
     if already_redeemed_today(chosen):
-        return jsonify({
+        return {
             "status": "declined",
             "reason": "daily_cap",
             "message": "Already redeemed today",
             "member": member_summary,
             "offering_name": chosen["offering_name"],
-        }), 200
+        }
 
     # Instructor attribution is best-effort only — instructor_id is not
     # required by /packages/redeem, and there's no way for an unattended
@@ -391,21 +427,21 @@ def scan_member():
             member_id, access_token,
             f"Auto-redeem API error for {chosen['offering_name']}: {e}"
         )
-        return jsonify({
+        return {
             "status": "error",
             "reason": "api_error",
             "message": "Unable to process — see front desk",
             "member": member_summary,
-        }), 200
+        }
 
-    return jsonify({
+    return {
         "status": "redeemed",
         "member": member_summary,
         "offering_name": chosen["offering_name"],
         "instructor_name": chosen["default_instructor_name"] if instructor_id else None,
         "remaining_instances": chosen["remaining_instances"] - 1,
         "total_instances": chosen["total_instances"],
-    })
+    }
 
 
 def fetch_member_photo(member_id, access_token):
